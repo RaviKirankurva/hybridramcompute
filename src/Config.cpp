@@ -63,4 +63,3 @@ void Config::parse(const string& fname)
     file.close();
 }
 
-

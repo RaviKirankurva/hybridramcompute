@@ -655,3 +655,4 @@ void Controller<TLDRAM>::cmd_issue_autoprecharge(typename TLDRAM::Command& cmd,
 } /*namespace ramulator*/
 
 #endif /*__CONTROLLER_H*/
+

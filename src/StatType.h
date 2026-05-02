@@ -1,3 +1,4 @@
+#include <cstdint>
 #ifndef __STATTYPE_H
 #define __STATTYPE_H
 

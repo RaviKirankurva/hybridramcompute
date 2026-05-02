@@ -2,12 +2,21 @@
 #include "SALP.h"
 #include "ALDRAM.h"
 #include "TLDRAM.h"
+#include <iostream>
+#include <string>
 
 using namespace ramulator;
+using namespace std;
+
+/******** USER CONFIG ********/
+static bool user_config_done = false;
+static int mode = 0; // 0=LOCAL, 1=CXL, 2=HYBRID  // added by Ravi
+static int precision_mode = 2; // 0=FP32,1=FP16,2=INT8
 
 namespace ramulator
 {
 
+/**************** SALP HELPERS ****************/
 static vector<int> get_offending_subarray(DRAM<SALP>* channel, vector<int> & addr_vec){
     int sa_id = 0;
     auto rank = channel->children[addr_vec[int(SALP::Level::Rank)]];
@@ -24,7 +33,6 @@ static vector<int> get_offending_subarray(DRAM<SALP>* channel, vector<int> & add
     return offending;
 }
 
-
 template <>
 vector<int> Controller<SALP>::get_addr_vec(SALP::Command cmd, list<Request>::iterator req){
     if (cmd == SALP::Command::PRE_OTHER)
@@ -33,12 +41,10 @@ vector<int> Controller<SALP>::get_addr_vec(SALP::Command cmd, list<Request>::ite
         return req->addr_vec;
 }
 
-
 template <>
 bool Controller<SALP>::is_ready(list<Request>::iterator req){
     SALP::Command cmd = get_first_cmd(req);
     if (cmd == SALP::Command::PRE_OTHER){
-
         vector<int> addr_vec = get_offending_subarray(channel, req->addr_vec);
         return channel->check(cmd, addr_vec.data(), clk);
     }
@@ -51,123 +57,176 @@ void Controller<ALDRAM>::update_temp(ALDRAM::Temp current_temperature){
 }
 
 
+/**************** TLDRAM CONTROLLER ****************/
 template <>
 void Controller<TLDRAM>::tick(){
+
     clk++;
+
+    /*********** USER INPUT (ONLY ONCE) ***********/
+    if (!user_config_done) {
+        string mem_choice, prec_choice;
+
+        cout << "\nSelect Memory Mode (local / cxl / hybrid): ";
+        cin >> mem_choice;
+
+        if (mem_choice == "local") mode = 0;
+        else if (mem_choice == "cxl") mode = 1;
+        else mode = 2; // HYBRID
+
+        cout << "Select Precision (FP32 / FP16 / INT8): ";
+        cin >> prec_choice;
+
+        if (prec_choice == "FP32") precision_mode = 0;
+        else if (prec_choice == "FP16") precision_mode = 1;
+        else precision_mode = 2;
+
+        cout << "\n===== CONFIG SELECTED =====\n";
+
+        if (mode == 0)
+            cout << "Memory: LOCAL DRAM\n";
+        else if (mode == 1)
+            cout << "Memory: CXL DRAM\n";
+        else
+            cout << "Memory: HYBRID DRAM\n";
+
+        cout << "Precision: " 
+             << (precision_mode == 0 ? "FP32" :
+                precision_mode == 1 ? "FP16" : "INT8") << endl;
+
+        if (mode == 1)
+            cout << "Architecture: CPU → CXL → DRAM + Compute\n";
+        else if (mode == 0)
+            cout << "Architecture: CPU → Local DRAM + Compute\n";
+        else
+            cout << "Architecture: CPU → Hybrid (Local + CXL)\n";
+
+        cout << "===========================\n\n";
+
+        user_config_done = true;
+    }
+
+    /******** NORMAL FLOW ********/
     req_queue_length_sum += readq.size() + writeq.size();
     read_req_queue_length_sum += readq.size();
     write_req_queue_length_sum += writeq.size();
 
-    /*** 1. Serve completed reads ***/
+    /*** COMPLETE REQUESTS ***/
     if (pending.size()) {
         Request& req = pending[0];
         if (req.depart <= clk) {
-          if (req.depart - req.arrive > 1) {
-                  read_latency_sum += req.depart - req.arrive;
-                  channel->update_serving_requests(
-                      req.addr_vec.data(), -1, clk);
-          }
+
+            if (req.depart - req.arrive > 1) {
+                read_latency_sum += req.depart - req.arrive;
+                channel->update_serving_requests(req.addr_vec.data(), -1, clk);
+            }
+
             req.callback(req);
             pending.pop_front();
         }
     }
 
-    /*** 2. Should we schedule refreshes? ***/
+    /*** REFRESH ***/
     refresh->tick_ref();
 
-    /*** 3. Should we schedule writes? ***/
+    /*** WRITE MODE SWITCH ***/
     if (!write_mode) {
-        // yes -- write queue is almost full or read queue is empty
-        if (writeq.size() >= int(0.8 * writeq.max) /*|| readq.size() == 0*/)
+        if (writeq.size() >= int(0.8 * writeq.max))
             write_mode = true;
-    }
-    else {
-        // no -- write queue is almost empty and read queue is not empty
+    } else {
         if (writeq.size() <= int(0.2 * writeq.max) && readq.size() != 0)
             write_mode = false;
     }
 
-    /*** 4. Find the best command to schedule, if any ***/
+    /*** PICK REQUEST ***/
     Queue* queue = !write_mode ? &readq : &writeq;
     if (otherq.size())
-        queue = &otherq;  // "other" requests are rare, so we give them precedence over reads/writes
+        queue = &otherq;
 
     auto req = scheduler->get_head(queue->q);
+
     if (req == queue->q.end() || !is_ready(req)) {
-        // we couldn't find a command to schedule -- let's try to be speculative
         auto cmd = TLDRAM::Command::PRE;
         vector<int> victim = rowpolicy->get_victim(cmd);
-        if (!victim.empty()){
+        if (!victim.empty())
             issue_cmd(cmd, victim);
-        }
-        return;  // nothing more to be done this cycle
+        return;
     }
 
+    /*** FIRST COMMAND TRACKING ***/
     if (req->is_first_command) {
-        int coreid = req->coreid;
         req->is_first_command = false;
-        if (req->type == Request::Type::READ || req->type == Request::Type::WRITE) {
-          channel->update_serving_requests(req->addr_vec.data(), 1, clk);
-        }
-        int tx = (channel->spec->prefetch_size * channel->spec->channel_width / 8);
-        if (req->type == Request::Type::READ) {
-            if (is_row_hit(req)) {
-                ++read_row_hits[coreid];
-                ++row_hits;
-            } else if (is_row_open(req)) {
-                ++read_row_conflicts[coreid];
-                ++row_conflicts;
-            } else {
-                ++read_row_misses[coreid];
-                ++row_misses;
-            }
-          read_transaction_bytes += tx;
-        } else if (req->type == Request::Type::WRITE) {
-          if (is_row_hit(req)) {
-              ++write_row_hits[coreid];
-              ++row_hits;
-          } else if (is_row_open(req)) {
-              ++write_row_conflicts[coreid];
-              ++row_conflicts;
-          } else {
-              ++write_row_misses[coreid];
-              ++row_misses;
-          }
-          write_transaction_bytes += tx;
-        }
+
+        if (req->type == Request::Type::READ || req->type == Request::Type::WRITE)
+            channel->update_serving_requests(req->addr_vec.data(), 1, clk);
     }
 
-    /*** 5. Change a read request to a migration request ***/
-    if (req->type == Request::Type::READ) {
-        req->type = Request::Type::EXTENSION;
-    }
-
-    // issue command on behalf of request
+    /*** ISSUE CMD ***/
     auto cmd = get_first_cmd(req);
     issue_cmd(cmd, get_addr_vec(cmd, req));
 
-    // check whether this is the last command (which finishes the request)
     if (cmd != channel->spec->translate[int(req->type)])
         return;
 
-    // set a future completion time for read requests
-    if (req->type == Request::Type::READ || req->type == Request::Type::EXTENSION) {
-        req->depart = clk + channel->spec->read_latency;
+    /******** YOUR ARCHITECTURE ********/
+    if (req->type == Request::Type::READ) {
+
+        int dram_latency = channel->spec->read_latency;
+
+        /***** MODE DECISION (added by Ravi) *****/
+        bool is_remote = false;
+
+        if (mode == 0) {
+            is_remote = false; // LOCAL
+        }
+        else if (mode == 1) {
+            is_remote = true;  // CXL
+        }
+        else {
+            // HYBRID dynamic
+            int load = readq.size() + writeq.size();
+            int pending_load = pending.size();
+            int threshold = 32;
+
+            is_remote = (load + pending_load > threshold);
+
+            // Debug (optional)
+            if (clk % 200000000 == 0) {
+                cout << "[HYBRID] load=" << load
+                     << " pending=" << pending_load
+                     << " → " << (is_remote ? "CXL" : "LOCAL") << endl;
+            }
+        }
+
+        /*** COMPUTE LATENCY ***/
+        int compute_delay =
+            (precision_mode == 0) ? 200 :
+            (precision_mode == 1) ? 120 : 60;
+
+        /*** CXL PENALTY ***/
+        int cxl_latency = is_remote ? 300 : 0;
+
+        /*** TOTAL LATENCY ***/
+        int total_latency = dram_latency + compute_delay + cxl_latency;
+
+        req->depart = clk + total_latency;
+
         pending.push_back(*req);
     }
-    if (req->type == Request::Type::WRITE) {
+    else if (req->type == Request::Type::WRITE) {
         channel->update_serving_requests(req->addr_vec.data(), -1, clk);
     }
 
-    // remove request from queue
     queue->q.erase(req);
 }
 
+
+/******** TLDRAM NO AUTOPRECHARGE ********/
 template<>
-void Controller<TLDRAM>::cmd_issue_autoprecharge(typename TLDRAM::Command& cmd,
-                                                    const vector<int>& addr_vec) {
-    //TLDRAM currently does not have autoprecharge commands
+void Controller<TLDRAM>::cmd_issue_autoprecharge(
+    typename TLDRAM::Command& cmd,
+    const vector<int>& addr_vec) {
     return;
 }
 
-} /* namespace ramulator */
+} // namespace ramulator
